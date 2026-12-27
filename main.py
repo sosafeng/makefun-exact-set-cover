@@ -9,7 +9,8 @@ covering {0..U-1}, or -1 if impossible.
 
 Method: branch-and-bound over uncovered-element bitmasks.
   * dominated subsets removed up front,
-  * greedy upper bound,
+  * multi-start greedy upper bound (plain, frequency-weighted and
+    forced-first-set variants, each pruned of redundant sets),
   * lower bounds: ceil(remaining / max new coverage) and a greedy
     packing bound (elements no single subset covers two of),
   * branch on the uncovered element with fewest covering subsets
@@ -49,17 +50,67 @@ def solve_one(U, masks_in):
     if len(masks) == 1:
         return 1
 
-    # Greedy upper bound.
-    uncovered = full
-    greedy = 0
-    while uncovered:
-        best_m, best_c = 0, -1
-        for m in masks:
-            c = (m & uncovered).bit_count()
-            if c > best_c:
-                best_c, best_m = c, m
-        uncovered &= ~best_m
-        greedy += 1
+    # Multi-start greedy upper bound. A single greedy path often
+    # overshoots the optimum by one, which weakens every prune in
+    # the search below; a handful of deterministic variants (plain
+    # max-coverage, frequency-weighted coverage favouring rare
+    # elements, and forcing each of the three largest subsets
+    # first; eight variants in total, more cost more than they
+    # save) usually closes that gap. Each cover is then pruned of
+    # redundant sets. Cost is negligible at M <= 64.
+    freq = [0] * U
+    for m in masks:
+        mm = m
+        while mm:
+            lsb = mm & -mm
+            freq[lsb.bit_length() - 1] += 1
+            mm ^= lsb
+    rarity = [1.0 / f if f else 0.0 for f in freq]
+
+    def greedy_cover(weighted, flip_ties, first):
+        uncovered = full
+        chosen = []
+        if first:
+            chosen.append(first)
+            uncovered &= ~first
+        while uncovered:
+            best_m, best_key = 0, None
+            for m in masks:
+                new = m & uncovered
+                if not new:
+                    continue
+                if weighted:
+                    score = 0.0
+                    mm = new
+                    while mm:
+                        lsb = mm & -mm
+                        score += rarity[lsb.bit_length() - 1]
+                        mm ^= lsb
+                else:
+                    score = float(new.bit_count())
+                key = (score, m if flip_ties else -m)
+                if best_key is None or key > best_key:
+                    best_key, best_m = key, m
+            chosen.append(best_m)
+            uncovered &= ~best_m
+        # Drop redundant sets (latest first): a set whose elements
+        # are all covered by the others only inflates the bound.
+        i = len(chosen) - 1
+        while i >= 0:
+            rest_union = 0
+            for j, m in enumerate(chosen):
+                if j != i:
+                    rest_union |= m
+            if rest_union == full:
+                chosen.pop(i)
+            i -= 1
+        return len(chosen)
+
+    greedy = min(
+        greedy_cover(w, False, first)
+        for w in (False, True)
+        for first in [0] + masks[:3]
+    )
     best = [greedy]
 
     # Per-element covering subsets and union of subsets covering it
@@ -78,14 +129,17 @@ def solve_one(U, masks_in):
     max_mask_pop = masks[0].bit_count()
     memo = {}
 
-    def lower_bound(uncovered):
-        # Packing bound.
+    def lower_bound(uncovered, need):
+        # Packing bound. Once it reaches `need` the caller prunes
+        # regardless of the ceil bound, so skip that scan.
         rest = uncovered
         packing = 0
         while rest:
             lsb = rest & -rest
             e = lsb.bit_length() - 1
             packing += 1
+            if packing >= need:
+                return packing
             rest &= ~elem_union[e]
         # Ceil bound with actual max new coverage.
         remaining = uncovered.bit_count()
@@ -119,7 +173,7 @@ def solve_one(U, masks_in):
         if seen is not None and seen <= depth:
             return
         memo[uncovered] = depth
-        if depth + lower_bound(uncovered) >= best[0]:
+        if depth + lower_bound(uncovered, best[0] - depth) >= best[0]:
             return
 
         # Branch element: fewest covering subsets (MRV).
